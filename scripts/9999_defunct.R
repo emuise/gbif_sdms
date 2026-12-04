@@ -122,3 +122,52 @@ species_accumulation_curve <- function(spec_list) {
 egg <- species_accumulation_curve(
   taxa_join %>% filter(class == "Aves") %>% pull(species)
 )
+
+
+# one weighted target-group background per si group, cached
+make_tgb <- function(group, n = 10000) {
+  savename <- here::here(
+    "data",
+    "pseudoabsences",
+    glue::glue("tgb_{group}.csv")
+  )
+  if (file.exists(savename)) {
+    return(read_csv(savename, show_col_types = FALSE))
+  }
+  message(glue::glue("making target group background for {group}"))
+
+  tg_raw <- here::here(
+    covariate_path,
+    "sample_intensity",
+    glue::glue("{group}-raw.tif")
+  ) %>%
+    rast()
+
+  cells <- spatSample(
+    tg_raw,
+    n * 2,
+    method = "weights",
+    cells = TRUE,
+    na.rm = TRUE
+  )[, "cell"] %>%
+    unique()
+
+  coords <- xyFromCell(covariates, cells)
+
+  tgb <- tibble(species = "Pseudoabsence", cell = cells, n = 0) %>%
+    mutate(x = coords[, 1], y = coords[, 2], covariates[cell]) %>%
+    drop_na() %>%
+    slice_sample(n = n)
+
+  write_csv(tgb, savename)
+  tgb
+}
+
+groups <- fs::dir_ls(
+  here::here(covariate_path, "sample_intensity"),
+  regexp = "-raw.tif$"
+) %>%
+  basename() %>%
+  str_remove("-raw.tif")
+
+walk(groups, make_tgb)

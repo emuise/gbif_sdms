@@ -18,6 +18,11 @@ clean_dir <- here::here("data", "gbif_noram")
 cellcount_dir <- here::here("data", "cellcounts")
 pred_dir <- here::here("data", "predictions")
 fs::dir_create(pred_dir)
+# model info (small, per species) and fitted models (larger, kept separate so
+# info files load quickly and models can be deleted if space gets tight)
+model_info_dir <- here::here("data", "model_info")
+model_dir <- here::here(model_info_dir, "models")
+fs::dir_create(model_dir)
 
 species_list <- here::here("data", "bc_species", "species_list.rds") %>%
   read_rds()
@@ -70,8 +75,11 @@ taxa_join <- read_parquet(taxa_join_loc)
 
 # this is the cellcounts index
 # within the sdm function, we identify all files with each
+# the index stores file names; resolve them on this machine. basename() also
+# handles older indexes that stored absolute paths from another computer
 cc_index <- here::here("data", "cellcounts_species_index.parquet") %>%
-  read_parquet()
+  read_parquet() %>%
+  mutate(file = here::here("data", "cellcounts_by_phylum", basename(file)))
 
 # covariate stack
 
@@ -139,7 +147,9 @@ covariates <- c(bioclim, lc, topo, soil, hfi, sample_intensity$all_species)
 all_covariates <- c(covariates, bioclim_fut)
 
 # current (non-future) covariate columns, the default training set
-train_names <- names(covariates)
+# hii and cropland dropped: they pick up road/access sampling bias that the
+# smoothed all_species covariate misses (hard road lines in black bear maps)
+train_names <- setdiff(names(covariates), c("hii", "cropland"))
 
 # this is a data frame of ALL covariates, including future and soils
 cov_pq_loc <- here::here(covariate_path, "all_cov.parquet")
@@ -157,79 +167,61 @@ cov_df <- read_parquet(cov_pq_loc) %>%
 cov_row <- rep(NA_integer_, ncell(covariates))
 cov_row[cov_df$cell] <- seq_len(nrow(cov_df))
 
-# future covariate table: current climate columns replaced by the _fut columns
-# (shallow copy, only the replaced columns take new memory)
-cov_df_fut <- cov_df
-cov_df_fut[bc_vars] <- cov_df[glue::glue("{bc_vars}_fut")]
+# prediction surface: bc only. training/testing stay continent-wide (cov_df),
+# so niches aren't truncated at the bc border; only predictions are cropped
+# cell ids stay those of the continental grid: to map predictions, fill a
+# raster with the geometry of `covariates` by cell, then crop to bc (cropping
+# first renumbers cells)
+# recomputed every run (not cached): cell ids only mean something for this
+# exact grid, so a saved list would silently go stale if covariates change
+# bc boundary saved in 00 (same high-res boundary 02 used for the species list)
+bc_poly <- here::here("data", "bc_boundary", "bc_bound_hres.gpkg") %>%
+  vect() %>%
+  project(crs(covariates))
+
+# cells whose centre falls inside bc
+bc_cells <- cells(covariates[[1]], bc_poly)[, "cell"]
+
+# bc rows of cov_df (cells with complete covariates only)
+bc_df <- cov_df[cov_df$cell %in% bc_cells, ]
+
+# future bc table: current climate columns replaced by the _fut columns
+bc_df_fut <- bc_df
+bc_df_fut[bc_vars] <- bc_df[glue::glue("{bc_vars}_fut")]
 
 # generate and save pseudoabscences
 
 psabs_loc <- here::here("data", "pseudoabsences", "psabs.csv")
 fs::dir_create(dirname(psabs_loc))
 
-if (!file.exists(psabs_loc)) {
+# only cell ids are saved: row numbers change whenever all_cov.parquet is
+# rebuilt, so rows are looked up from cov_row on every load. if any saved cell
+# is no longer in cov_df (covariates changed), the file is redrawn
+make_psabs <- function(n = 10000) {
   set.seed(42)
-  psabs_rows <- sample(nrow(cov_df), 10000)
-
-  psabs_tib <- tibble(
+  tibble(
     species = "Pseudoabsence",
-    cell = cov_df$cell[psabs_rows],
-    n = 0,
-    row = psabs_rows
-  )
-
-  write_csv(psabs_tib, psabs_loc)
-}
-
-psabs_tib <- read_csv(psabs_loc)
-
-# one weighted target-group background per si group, cached
-make_tgb <- function(group, n = 10000) {
-  savename <- here::here(
-    "data",
-    "pseudoabsences",
-    glue::glue("tgb_{group}.csv")
-  )
-  if (file.exists(savename)) {
-    return(read_csv(savename, show_col_types = FALSE))
-  }
-  message(glue::glue("making target group background for {group}"))
-
-  tg_raw <- here::here(
-    covariate_path,
-    "sample_intensity",
-    glue::glue("{group}-raw.tif")
+    cell = cov_df$cell[sample(nrow(cov_df), n)],
+    n = 0
   ) %>%
-    rast()
-
-  cells <- spatSample(
-    tg_raw,
-    n * 2,
-    method = "weights",
-    cells = TRUE,
-    na.rm = TRUE
-  )[, "cell"] %>%
-    unique()
-
-  coords <- xyFromCell(covariates, cells)
-
-  tgb <- tibble(species = "Pseudoabsence", cell = cells, n = 0) %>%
-    mutate(x = coords[, 1], y = coords[, 2], covariates[cell]) %>%
-    drop_na() %>%
-    slice_sample(n = n)
-
-  write_csv(tgb, savename)
-  tgb
+    write_csv(psabs_loc)
 }
 
-groups <- fs::dir_ls(
-  here::here(covariate_path, "sample_intensity"),
-  regexp = "-raw.tif$"
-) %>%
-  basename() %>%
-  str_remove("-raw.tif")
+if (!file.exists(psabs_loc)) {
+  make_psabs()
+}
 
-walk(groups, make_tgb)
+psabs_tib <- read_csv(psabs_loc, show_col_types = FALSE) %>%
+  dplyr::select(species, cell, n) %>%
+  mutate(row = cov_row[cell])
+
+if (anyNA(psabs_tib$row)) {
+  message("saved pseudoabsence cells no longer in cov_df, redrawing")
+  make_psabs()
+  psabs_tib <- read_csv(psabs_loc, show_col_types = FALSE) %>%
+    mutate(row = cov_row[cell])
+}
+
 
 spec <- "Turdus migratorius"
 
@@ -247,11 +239,11 @@ run_sdm <- function(
   # defensive checks
   stopifnot(is.character(train_covariates))
   stopifnot(is.character(spec))
-  stopifnot(is.tibble(psabs_tib))
+  stopifnot(is_tibble(psabs_tib))
   # per-species random seed
   spec_seed <- sum(utf8ToInt(spec)) # deterministic per species, no extra packages
   set.seed(spec_seed)
-
+  spec_file <- str_replace_all(spec, " ", "_")
   si_group <- taxa_join %>%
     filter(species == spec) %>%
     pull(si_group)
@@ -303,24 +295,146 @@ run_sdm <- function(
     return(NULL)
   }
 
-  sdms <- fit_sdms(for_model, seed = spec_seed)
+  # save model info and models
+  # no file paths are saved, absolute paths differ between machines
+  model_info_loc <- here::here(
+    model_info_dir,
+    glue::glue("{spec_file}_info.rds")
+  )
+  models_loc <- here::here(
+    model_dir,
+    glue::glue("{spec_file}_models.rds")
+  )
 
-  preds_current <- predict_sdms(sdms, cov_df, for_model, "all_species")
-  preds_future <- predict_sdms(sdms, cov_df_fut, for_model, "all_species")
+  if (!file.exists(models_loc)) {
+    message("fitting sdms")
+    sdms <- fit_sdms(for_model, seed = spec_seed)
+    write_rds(sdms, models_loc)
+  } else {
+    message(glue::glue(
+      "Skipping fitting for {spec}: saved models found at {basename(models_loc)}, reading them."
+    ))
+    sdms <- read_rds(models_loc)
+  }
+
+  # models saved before thresholds were added have no test predictions
+  if (!"test_pred" %in% names(sdms)) {
+    message(glue::glue(
+      "Refitting {spec}: saved models have no test predictions for thresholds."
+    ))
+    sdms <- fit_sdms(for_model, seed = spec_seed)
+    write_rds(sdms, models_loc)
+
+    # predictions from the old models wouldn't match the new thresholds
+    old_preds <- here::here(
+      pred_dir,
+      glue::glue("{spec_file}_{c('current', 'future')}.parquet")
+    )
+    fs::file_delete(old_preds[fs::file_exists(old_preds)])
+  }
+
+  # max tss thresholds for each model and the ensemble
+  thresholds <- sdm_thresholds(sdms)
 
   # store as integer 0-1000 to save space
   to_int <- \(x) mutate(x, across(-cell, \(v) as.integer(round(v * 1000))))
 
-  spec_file <- str_replace_all(spec, " ", "_")
+  # brt learning rate and tree count vary by species (lr is halved when
+  # gbm.step doesn't converge), NULL if brt failed
+  brt_fit <- sdms %>%
+    filter(model == "brt") %>%
+    pull(fit)
 
-  write_parquet(
-    to_int(preds_current),
-    here::here(pred_dir, glue::glue("{spec_file}_current.parquet"))
+  brt_settings <- NULL
+  if (length(brt_fit) == 1) {
+    brt_settings <- list(
+      learning_rate = brt_fit[[1]]$model$shrinkage,
+      n_trees = brt_fit[[1]]$n_trees
+    )
+  }
+
+  model_info <- list(
+    species = spec,
+    si_group = si_group,
+    n_filter = n_filter,
+    seed = spec_seed,
+    train_covariates = train_covariates,
+    # training set: cell ids, n and covariate values, so it is reproducible
+    # even if all_cov.parquet is rebuilt
+    pa = spec_psab,
+    n_presence = sum(for_model$pa == 1),
+    n_background = sum(for_model$pa == 0),
+    metrics = sdms %>%
+      dplyr::select(model, metrics) %>%
+      unnest(metrics),
+    # value the bias covariate is fixed at for prediction
+    bias_values = bias_max_values(for_model, "all_species"),
+    thresholds = thresholds,
+    brt_settings = brt_settings,
+    fitted_at = Sys.time()
   )
-  write_parquet(
-    to_int(preds_future),
-    here::here(pred_dir, glue::glue("{spec_file}_future.parquet"))
+
+  write_rds(model_info, model_info_loc)
+
+  current_save_loc <- here::here(
+    pred_dir,
+    glue::glue("{spec_file}_current.parquet")
   )
+  future_save_loc <- here::here(
+    pred_dir,
+    glue::glue("{spec_file}_future.parquet")
+  )
+
+  if (all(fs::file_exists(c(current_save_loc, future_save_loc)))) {
+    message(glue::glue(
+      "Skipping prediction for {spec}: current and future predictions already exist."
+    ))
+    return(list(
+      species = spec,
+      metrics = sdms %>%
+        dplyr::select(model, metrics) %>%
+        unnest(metrics),
+      # saved as integers 0-1000, divide to get back to probabilities
+      current = read_parquet(current_save_loc) %>%
+        mutate(across(-cell, \(v) v / 1000)),
+      future = read_parquet(future_save_loc) %>%
+        mutate(across(-cell, \(v) v / 1000)),
+      pa = spec_psab,
+      thresholds = thresholds
+    ))
+  }
+
+  if (!file.exists(current_save_loc)) {
+    message("")
+    message("predicting current")
+    preds_current <- predict_sdms(sdms, bc_df, for_model, "all_species")
+    write_parquet(
+      to_int(preds_current),
+      current_save_loc
+    )
+  } else {
+    message(glue::glue(
+      "Skipping current prediction for {spec}: {basename(current_save_loc)} already exists."
+    ))
+    preds_current <- read_parquet(current_save_loc) %>%
+      mutate(across(-cell, \(v) v / 1000))
+  }
+
+  if (!file.exists(future_save_loc)) {
+    message("")
+    message("predicting future")
+    preds_future <- predict_sdms(sdms, bc_df_fut, for_model, "all_species")
+    write_parquet(
+      to_int(preds_future),
+      future_save_loc
+    )
+  } else {
+    message(glue::glue(
+      "Skipping future prediction for {spec}: {basename(future_save_loc)} already exists."
+    ))
+    preds_future <- read_parquet(future_save_loc) %>%
+      mutate(across(-cell, \(v) v / 1000))
+  }
 
   list(
     species = spec,
@@ -329,16 +443,55 @@ run_sdm <- function(
       unnest(metrics),
     current = preds_current,
     future = preds_future,
-    pa = spec_psab
+    pa = spec_psab,
+    thresholds = thresholds
   )
 }
 
-system.time({
-  turd_sdm <- run_sdm(spec, train_names, psabs_tib)
-})
+
 system.time({
   gulo_sdm <- run_sdm("Gulo gulo", train_names, psabs_tib)
 })
-system.time({
-  prim_sdm <- run_sdm("Dodecatheon hendersonii", train_names, psabs_tib)
+
+
+# ---------------------------------------------------------------------------
+# ten bc mammals: run and plot
+# ---------------------------------------------------------------------------
+
+fig_dir <- here::here("figures", "sdm_maps")
+fs::dir_create(fig_dir)
+
+mammals <- c(
+  "Gulo gulo", # wolverine
+  "Rangifer tarandus", # caribou
+  "Ursus americanus", # black bear
+  "Ursus arctos", # grizzly bear
+  "Odocoileus hemionus", # mule deer
+  "Alces alces", # moose, heat sensitive at southern range edge
+  "Oreamnos americanus", # mountain goat, alpine
+  "Ochotona princeps", # american pika, alpine, heat sensitive
+  "Marmota caligata", # hoary marmot, alpine
+  "Lynx canadensis" # canada lynx, deep snow specialist
+)
+
+walk(mammals, \(spec) {
+  message("")
+  message(glue::glue("---- {spec} ----"))
+
+  sdm <- run_sdm(spec, train_names, psabs_tib)
+
+  if (is.null(sdm)) {
+    return()
+  }
+
+  spec_file <- str_replace_all(spec, " ", "_")
+
+  plot_sdm(sdm, covariates[[1]], bc_poly, bc_cells) %>%
+    ggsave(
+      filename = here::here(fig_dir, glue::glue("{spec_file}_map.png")),
+      plot = .,
+      width = 10,
+      height = 11,
+      dpi = 300
+    )
 })

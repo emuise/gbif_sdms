@@ -1,6 +1,8 @@
-library(dismo) # maxent (java), gbm.step
+library(dismo) # gbm.step (no java needed)
+library(maxnet) # maxent in pure r (glmnet), no java/rJava
 library(gbm)
 library(ranger)
+library(patchwork) # combining ggplots (plot_sdm)
 
 # sdm fitting functions, sourced in 04
 #
@@ -8,6 +10,8 @@ library(ranger)
 # - eckert et al. 2023 (nat comms, 30x30, pollock lab): brt + maxent via dismo,
 #   5000 presences / 10000 background, sample effort covariate set to max at
 #   prediction, maxent hinge-only, brt tc = 4 / lr = 0.001 / bag = 0.6
+#   (maxent is fit here with maxnet, the r port, instead of dismo's java
+#   maxent, so nothing needs java on the laptops or the cluster)
 # - wightman et al. 2025 (biorxiv, pollock lab): bias covariate correction
 #   (30 km gbif density, fixed at max for prediction), brt tc = 4 / lr = 0.08 /
 #   bag = 0.6 / step = 200, 70/30 train/test, auroc + auprc + tss
@@ -27,25 +31,52 @@ default_threads <- function() {
 }
 
 # ---------------------------------------------------------------------------
-# maxent (dismo, java)
+# maxent (maxnet)
 # ---------------------------------------------------------------------------
 
-# hinge features only (eckert, wightman)
-maxent_args <- c(
-  "-P",
-  "noautofeature",
-  "nolinear",
-  "noquadratic",
-  "nothreshold",
-  "noproduct"
-)
+# hinge features only (eckert, wightman), as classes = "h"
+# maxnet defaults match java maxent: presences are added to the background
+# (addsamplestobackground = TRUE) and regmult = 1
+#
+# maxnet 0.1.4 bug: hinge() makes a forward hinge at the first knot and a
+# reverse hinge at the last knot that are the same feature, (x - min) /
+# (max - min), with the same name "min:max". if glmnet keeps both,
+# predict.maxnet() merges the duplicate name into one formula term and fails
+# with "non-conformable arguments" (inside maxnet(), which predicts on the
+# training data). hinge_dedup() drops the duplicate reverse hinge; it is put in
+# the formula's environment so model.matrix() uses it instead of maxnet::hinge.
+# prediction is unaffected: predict.maxnet() rebuilds terms with hingeval()
+hinge_dedup <- function(x, nknots = 50) {
+  min <- min(x)
+  max <- max(x)
+  k <- seq(min, max, length = nknots)
+  rev_k <- k[-c(1, nknots)] # maxnet uses k[-1], whose last knot duplicates lh[, 1]
+  lh <- outer(x, utils::head(k, -1), \(w, h) maxnet:::hingeval(w, h, max))
+  rh <- outer(x, rev_k, \(w, h) maxnet:::hingeval(w, min, h))
+  colnames(lh) <- paste("", utils::head(k, -1), max, sep = ":")
+  colnames(rh) <- paste("", min, rev_k, sep = ":")
+  cbind(lh, rh)
+}
 
-fit_maxent <- function(for_model, args = maxent_args) {
+maxnet_formula <- function(p, data, classes) {
+  f <- maxnet::maxnet.formula(p, data, classes = classes)
+  env <- new.env(parent = environment(f))
+  env$hinge <- hinge_dedup
+  environment(f) <- env
+  f
+}
+
+fit_maxent <- function(for_model, classes = "h", regmult = 1) {
   x <- for_model %>%
     dplyr::select(-pa) %>%
     as.data.frame()
 
-  model <- dismo::maxent(x = x, p = for_model$pa, args = args)
+  model <- maxnet::maxnet(
+    p = for_model$pa,
+    data = x,
+    f = maxnet_formula(for_model$pa, x, classes = classes),
+    regmult = regmult
+  )
 
   list(type = "maxent", model = model, vars = names(x))
 }
@@ -179,7 +210,8 @@ predict_df <- function(sdm, data, n_threads = default_threads()) {
 
   switch(
     sdm$type,
-    maxent = dismo::predict(sdm$model, data, args = "outputformat=cloglog"),
+    # clamps to the training range by default, like java maxent
+    maxent = as.vector(predict(sdm$model, data, type = "cloglog")),
     brt = gbm::predict.gbm(
       sdm$model,
       data,
@@ -214,6 +246,12 @@ predict_table <- function(
   chunk_size = 1e6,
   n_threads = default_threads()
 ) {
+  # maxnet builds a dense rows x hinge-terms matrix to predict, so use
+  # smaller chunks to keep memory down
+  if (sdm$type == "maxent") {
+    chunk_size <- min(chunk_size, 2.5e5)
+  }
+
   chunks <- split(
     seq_len(nrow(cov_df)),
     ceiling(seq_len(nrow(cov_df)) / chunk_size)
@@ -254,6 +292,17 @@ tss_max <- function(obs, pred) {
   max(sens + spec - 1)
 }
 
+# threshold at max tss (max sensitivity + specificity, liu et al. 2013, 2016)
+# predicted presence is pred >= threshold
+tss_threshold <- function(obs, pred) {
+  ord <- order(pred, decreasing = TRUE)
+  o <- obs[ord]
+  p <- pred[ord]
+  sens <- cumsum(o == 1) / sum(o == 1)
+  spec <- 1 - cumsum(o == 0) / sum(o == 0)
+  p[which.max(sens + spec - 1)]
+}
+
 sdm_metrics <- function(obs, pred) {
   tibble(
     auc_roc = auc_roc(obs, pred),
@@ -274,15 +323,21 @@ sdm_fitters <- list(
 
 # 70/30 split (wightman) stratified on pa, evaluate on the test set,
 # then refit on all data for prediction
-# returns a tibble: one row per model with test metrics and the full-data fit
+# returns a tibble: one row per model with test metrics, test predictions
+# (for thresholds) and the full-data fit
 fit_sdms <- function(
   for_model,
   models = names(sdm_fitters),
   prop = 0.7,
   refit_full = TRUE,
-  seed = 42
+  seed = 42,
+  bias_vars = "all_species"
 ) {
   set.seed(seed)
+
+  # maps are predicted with the bias covariate at its max, so test predictions
+  # for thresholds use the same value or the threshold won't match the maps
+  bias_values <- bias_max_values(for_model, bias_vars)
 
   train_rows <- for_model %>%
     mutate(row = row_number()) %>%
@@ -303,7 +358,10 @@ fit_sdms <- function(
       return(NULL)
     }
 
+    # metrics use the real bias values (how well the model discriminates)
     metrics <- sdm_metrics(test$pa, predict_df(train_fit, test))
+    # thresholds use the bias max (same scale as the maps)
+    test_pred <- predict_df(train_fit, set_bias(test, bias_values))
 
     full_fit <- train_fit
     if (refit_full) {
@@ -319,6 +377,8 @@ fit_sdms <- function(
     tibble(
       model = name,
       metrics = list(metrics),
+      test_obs = list(test$pa),
+      test_pred = list(test_pred),
       fit = list(full_fit)
     )
   }) %>%
@@ -359,6 +419,24 @@ ensemble_sdm <- function(preds, weights = c(maxent = 1, brt = 1, rf = 1)) {
     mutate(ensemble = as.vector(as.matrix(preds[models]) %*% w))
 }
 
+# max tss threshold for each model and the ensemble, from the test predictions
+# saved by fit_sdms(). the ensemble threshold is chosen on the ensemble's own
+# test predictions, not by averaging the model thresholds
+sdm_thresholds <- function(sdms, weights = c(maxent = 1, brt = 1, rf = 1)) {
+  test_preds <- sdms$test_pred
+  names(test_preds) <- sdms$model
+  # same split for every model, so any model's test_obs will do
+  obs <- sdms$test_obs[[1]]
+
+  test_preds <- as_tibble(test_preds) %>%
+    ensemble_sdm(weights)
+
+  tibble(
+    model = names(test_preds),
+    threshold = map_dbl(test_preds, \(p) tss_threshold(obs, p))
+  )
+}
+
 # fill prediction columns into rasters by cell number
 preds_to_rast <- function(
   preds,
@@ -374,4 +452,94 @@ preds_to_rast <- function(
 
   names(out) <- cols
   out
+}
+
+# ---------------------------------------------------------------------------
+# plotting
+# ---------------------------------------------------------------------------
+
+# four panel bc map for one species, from a run_sdm() result:
+#   top: ensemble probability, current and future
+#   bottom: predicted presence (ensemble >= max tss threshold), current and future
+# training presences inside bc are drawn on every panel
+#
+# template: the continental grid predictions were made on (covariates[[1]]);
+# rasters are filled on it by cell, then cropped to bc (cropping first would
+# renumber the cells). maps are then projected to bc albers (epsg:3005), the
+# continental laea grid makes bc look tilted
+plot_sdm <- function(sdm, template, bc_poly, bc_cells) {
+  thresh <- sdm$thresholds %>%
+    filter(model == "ensemble") %>%
+    pull(threshold)
+
+  panel_names <- c("Current (1991-2020)", "Future (2081-2100, SSP5-8.5)")
+
+  bc_albers <- project(bc_poly, "EPSG:3005")
+
+  prob <- c(
+    preds_to_rast(ensemble_sdm(sdm$current), template, "ensemble"),
+    preds_to_rast(ensemble_sdm(sdm$future), template, "ensemble")
+  ) %>%
+    crop(bc_poly, mask = TRUE) %>%
+    project("EPSG:3005", method = "bilinear") %>%
+    mask(bc_albers)
+
+  names(prob) <- panel_names
+
+  # 0/1 with labels so ggplot uses a discrete scale
+  pres <- as.int(prob >= thresh)
+  levels(pres) <- rep(
+    list(data.frame(id = 0:1, presence = c("Absent", "Present"))),
+    nlyr(pres)
+  )
+  names(pres) <- panel_names
+
+  # training presences inside bc, projected to bc albers
+  train_pts <- sdm$pa %>%
+    filter(n > 0, cell %in% bc_cells)
+
+  train_xy <- xyFromCell(template, train_pts$cell) %>%
+    project(from = crs(template), to = "EPSG:3005") %>%
+    as.data.frame()
+  names(train_xy) <- c("x", "y")
+
+  prob_plot <- ggplot() +
+    geom_spatraster(data = prob) +
+    geom_spatvector(data = bc_albers, fill = NA, linewidth = 0.2) +
+    geom_point(data = train_xy, aes(x = x, y = y), size = 0.2, alpha = 0.4) +
+    facet_wrap(~lyr, ncol = 2) +
+    scale_fill_viridis_c(
+      name = "Probability",
+      limits = c(0, 1),
+      na.value = "transparent"
+    ) +
+    labs(x = NULL, y = NULL)
+
+  pres_plot <- ggplot() +
+    geom_spatraster(data = pres) +
+    geom_spatvector(data = bc_albers, fill = NA, linewidth = 0.2) +
+    geom_point(data = train_xy, aes(x = x, y = y), size = 0.2, alpha = 0.4) +
+    facet_wrap(~lyr, ncol = 2) +
+    scale_fill_manual(
+      name = "Predicted",
+      values = c(Absent = "grey85", Present = "#1b7837"),
+      na.value = "transparent",
+      na.translate = FALSE
+    ) +
+    labs(x = NULL, y = NULL)
+
+  ens_metrics <- sdm$metrics %>%
+    summarise(across(c(auc_roc, tss), mean))
+
+  prob_plot /
+    pres_plot +
+    patchwork::plot_annotation(
+      title = sdm$species,
+      subtitle = glue::glue(
+        "Ensemble of maxent, brt, rf | threshold (max TSS) = {round(thresh, 3)} | ",
+        "mean test AUC = {round(ens_metrics$auc_roc, 3)}, TSS = {round(ens_metrics$tss, 3)} | ",
+        "points: {nrow(train_pts)} training presences in BC"
+      ),
+      theme = theme(plot.title = element_text(face = "italic"))
+    )
 }
