@@ -9,6 +9,18 @@ fs::dir_create(dirname(covariate_path))
 scratch <- here::here("scratch")
 fs::dir_create(scratch)
 
+# bc boundary, saved once so later scripts never call bcmaps (which downloads
+# on first use, and cluster compute nodes have no internet). read it with
+# terra::vect(here::here("data", "bc_boundary", "bc_bound_hres.gpkg"))
+bc_bound_path <- here::here("data", "bc_boundary", "bc_bound_hres.gpkg")
+
+if (!file.exists(bc_bound_path)) {
+  fs::dir_create(dirname(bc_bound_path))
+  bcmaps::bc_bound_hres() %>%
+    terra::vect() %>%
+    terra::writeVector(bc_bound_path)
+}
+
 
 # this function downloads a zipped file to scratch, and then unzips it into the covariates folder
 # it only extracts rasters (tif files)

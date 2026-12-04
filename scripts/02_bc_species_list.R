@@ -14,7 +14,8 @@ fs::dir_create(spatcount_dir)
 c_files <- fs::dir_ls(clean_dir, recurse = TRUE, type = "file")
 
 
-bcb <- bcmaps::bc_bound_hres() %>%
+# bc boundary saved in 00
+bcb <- here::here("data", "bc_boundary", "bc_bound_hres.gpkg") %>%
   vect()
 
 bcb_sf <- bcb %>%
@@ -97,7 +98,7 @@ walk(
         n_total = n(),
         .groups = "drop"
       ) %>%
-      mutate(file = x)
+      mutate(file = basename(x)) # name only, absolute paths break across machines
 
     arrow::write_parquet(inout, savename)
   }

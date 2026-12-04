@@ -21,7 +21,8 @@ species_list <- here::here("data", "bc_species", "species_list.rds") %>%
 
 c_files <- fs::dir_ls(clean_dir, recurse = TRUE, type = "file")
 
-bcb <- bcmaps::bc_bound_hres() %>%
+# bc boundary saved in 00
+bcb <- here::here("data", "bc_boundary", "bc_bound_hres.gpkg") %>%
   vect()
 
 # this is downloaded in 00
@@ -143,9 +144,10 @@ if (!file.exists(spec_index_loc)) {
   species_index <- cc %>%
     distinct(kingdom, phylum, species) %>%
     collect() %>%
+    # store the file name only, not the absolute path, so the index works on
+    # every machine; 04 resolves it against here::here() at read time
     mutate(
-      file = here::here(
-        out_dir,
+      file = as.character(
         glue::glue("{map_chr(kingdom, safe)}__{map_chr(phylum, safe)}.parquet")
       )
     )
